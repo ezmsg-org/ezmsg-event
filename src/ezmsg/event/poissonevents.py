@@ -171,6 +171,8 @@ class PoissonEventState:
 
 class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, AxisArray, AxisArray, PoissonEventState]):
     def _reset_state(self, message: AxisArray) -> None:
+        if message.data.ndim != 2:
+            raise ValueError(f"PoissonEvent needs 2-D (time, ch) rates, got dims {message.dims}.")
         axis = resolve_stream_dim(message, self.STREAMING_DIMS)
         self.state.dims = [axis] + [d for d in message.dims if d != axis]
         n_channels = message.data.shape[message.get_axis_idx(self.state.dims[1])]

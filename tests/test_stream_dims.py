@@ -147,3 +147,23 @@ def test_poisson_events_land_on_the_right_channel(layout):
     assert events[:, 1].sum() > 0 and events[:, [0, 2]].sum() == 0
     time_dim = LAYOUTS[layout][0]
     assert out.axes[time_dim].gain == pytest.approx(1 / FS)
+
+
+@pytest.mark.parametrize(
+    "proc, data",
+    [
+        (
+            BinnedKernelActivation(BinnedKernelActivationSettings(bin_duration=0.01)),
+            sparse.COO(coords=np.array([[3, 10]]), data=np.array([1, 1]), shape=(50,)),
+        ),
+        (SparseKernelInserter(SparseKernelInserterSettings()), np.zeros(50)),
+        (PoissonEventTransformer(PoissonEventSettings(output_fs=1000.0)), np.full(5, 20.0)),
+    ],
+    ids=["BinnedKernelActivation", "SparseKernelInserter", "PoissonEvent"],
+)
+def test_1d_input_raises_clearly(proc, data):
+    """#46: 1-D input failed with an unrelated IndexError or dims-mismatch error."""
+    fs = 1000.0 if data.shape[0] == 50 else 50.0
+    msg = AxisArray(data, dims=["time"], axes={"time": AxisArray.TimeAxis(fs=fs)})
+    with pytest.raises(ValueError, match=r"\(time, ch\)"):
+        proc(msg)
