@@ -214,6 +214,8 @@ class SparseKernelInserter(
 
     def _reset_state(self, message: AxisArray) -> None:
         """Initialize state for new input stream."""
+        if message.data.ndim < 2:
+            raise ValueError(f"SparseKernelInserter needs (time, ch) events, got dims {message.dims}.")
         self._state.axis = resolve_stream_dim(message, self.STREAMING_DIMS)
         ax = message.get_axis_idx(self._state.axis)
         n_channels = int(np.prod([n for i, n in enumerate(message.data.shape) if i != ax]))

@@ -185,6 +185,8 @@ class BinnedKernelActivation(
         axis = resolve_stream_dim(message, self.STREAMING_DIMS)
         if axis not in message.axes or not hasattr(message.axes[axis], "gain"):
             raise ValueError("Could not determine sample rate from input message")
+        if message.data.ndim < 2:
+            raise ValueError(f"BinnedKernelActivation needs (time, ch) events, got dims {message.dims}.")
         self._state.axis = axis
         ax = message.get_axis_idx(axis)
         # Every non-stream element is a channel (exactly one other dim on the event path).
