@@ -40,17 +40,17 @@ class ActivationKernelType(str, Enum):
     """Alpha function: k(t) = (t/tau) * exp(-t/tau) for t >= 0."""
 
     COUNT = "count"
-    """Simple event counting (no kernel, just count events per bin)."""
+    """Simple event counting (no kernel, just count events per bin). Requires :attr:`BinAggregation.SUM`."""
 
 
 class BinAggregation(str, Enum):
     """How to aggregate activation within each bin."""
 
     LAST = "last"
-    """Use activation value at end of bin (default for activation features)."""
+    """Use activation value at end of bin (default for activation features). Not defined for the COUNT kernel."""
 
     MEAN = "mean"
-    """Average activation over the bin."""
+    """Average activation over the bin. Not defined for the COUNT kernel."""
 
     SUM = "sum"
     """Sum of activation over the bin (for count, this gives total count)."""
@@ -177,10 +177,10 @@ class BinnedKernelActivation(
 
     def _reset_state(self, message: AxisArray) -> None:
         """Initialize state for new input stream."""
-        if self.settings.kernel_type == ActivationKernelType.COUNT and self.settings.aggregation == BinAggregation.MAX:
+        if self.settings.kernel_type == ActivationKernelType.COUNT and self.settings.aggregation != BinAggregation.SUM:
             raise ValueError(
-                "BinAggregation.MAX is not defined for the COUNT kernel: a count has no time course within a bin. "
-                "Use BinAggregation.SUM for the number of events per bin."
+                f"BinAggregation.{BinAggregation(self.settings.aggregation).name} is not defined for the COUNT kernel: "
+                "a count has no time course within a bin. Use BinAggregation.SUM for the number of events per bin."
             )
         axis = resolve_stream_dim(message, self.STREAMING_DIMS)
         if axis not in message.axes or not hasattr(message.axes[axis], "gain"):
@@ -451,10 +451,7 @@ class BinnedKernelActivation(
         output = np.zeros((n_bins, n_channels), dtype=np.float64)
         event_idx = 0
 
-        # COUNT has no decay, so its MEAN reads the same running count as LAST.
-        if self.settings.aggregation == BinAggregation.LAST or (
-            self.settings.aggregation == BinAggregation.MEAN and self.settings.kernel_type == ActivationKernelType.COUNT
-        ):
+        if self.settings.aggregation == BinAggregation.LAST:
             # For LAST aggregation, process events up to each bin end
             for bin_idx, bin_end in enumerate(bin_ends):
                 bin_end_sample = int(bin_end)

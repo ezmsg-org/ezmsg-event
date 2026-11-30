@@ -409,6 +409,11 @@ class TestAggregationModes:
         assert result.data[0, 0] == 3.0  # Sum of all events in bin
 
 
+def _agg_for(kernel_type: ActivationKernelType) -> BinAggregation:
+    """The default LAST for the kernels; SUM, the only aggregation it supports, for COUNT."""
+    return BinAggregation.SUM if kernel_type == ActivationKernelType.COUNT else BinAggregation.LAST
+
+
 class TestEmptyTime:
     """Test handling of length-0 time dimension inputs."""
 
@@ -418,7 +423,11 @@ class TestEmptyTime:
     )
     def test_empty_time_after_init(self, kernel_type: ActivationKernelType):
         """Normal → empty → normal: mid-stream empty message."""
-        proc = BinnedKernelActivation(BinnedKernelActivationSettings(kernel_type=kernel_type, bin_duration=0.02))
+        proc = BinnedKernelActivation(
+            BinnedKernelActivationSettings(
+                kernel_type=kernel_type, bin_duration=0.02, aggregation=_agg_for(kernel_type)
+            )
+        )
         msg1 = make_sparse_event_msg(CHUNK_LEN, offset=0.0)
         msg_empty = make_sparse_event_msg(0, offset=CHUNK_LEN / FS)
         msg2 = make_sparse_event_msg(CHUNK_LEN, offset=CHUNK_LEN / FS)
@@ -439,7 +448,11 @@ class TestEmptyTime:
     )
     def test_empty_time_first(self, kernel_type: ActivationKernelType):
         """Empty → normal: empty first message triggers _reset_state on empty data."""
-        proc = BinnedKernelActivation(BinnedKernelActivationSettings(kernel_type=kernel_type, bin_duration=0.02))
+        proc = BinnedKernelActivation(
+            BinnedKernelActivationSettings(
+                kernel_type=kernel_type, bin_duration=0.02, aggregation=_agg_for(kernel_type)
+            )
+        )
         msg_empty = make_sparse_event_msg(0, offset=0.0)
         msg_normal = make_sparse_event_msg(CHUNK_LEN, offset=0.0)
 
@@ -689,3 +702,15 @@ class TestKernelMean(TestKernelSum):
         ref = _kernel_reference(events, kernel_type, 0.008, self.FS, normalize=True)
         out = self._run(kernel_type, events, [3, 1, 4, 1, 5, 9, 2, 6, 25, 3, 50, 7, 1, 83])
         np.testing.assert_allclose(out, ref.reshape(-1, 10, 2).mean(axis=1), rtol=1e-9, atol=1e-12)
+
+
+@pytest.mark.parametrize("aggregation", [BinAggregation.LAST, BinAggregation.MEAN, BinAggregation.MAX])
+def test_count_kernel_requires_sum(aggregation):
+    """#45: COUNT with anything but SUM raised for MAX only; LAST and MEAN returned a running count."""
+    proc = BinnedKernelActivation(
+        BinnedKernelActivationSettings(
+            kernel_type=ActivationKernelType.COUNT, bin_duration=0.01, aggregation=aggregation
+        )
+    )
+    with pytest.raises(ValueError, match=f"{aggregation.name} is not defined for the COUNT kernel"):
+        proc(make_sparse_event_msg(CHUNK_LEN))
