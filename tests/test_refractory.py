@@ -280,3 +280,24 @@ class TestRefractoryTransformer:
         result = RefractoryTransformer(RefractorySettings(dur=width / fs))(msg)
         assert result.data.nnz == 5  # (12, 0) and (9, 1) are dropped
         np.testing.assert_array_equal(result.data.todense(), expected)
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_refractory_of_one_or_two_samples_is_enforced(width):
+    """A refractory period of 1 or 2 samples used to be skipped entirely."""
+    fs = 1000.0
+    events = sparse.COO(coords=np.array([[10, 11, 12, 20, 22, 25], [0] * 6]), data=np.ones(6), shape=(50, 1))
+    msg = AxisArray(events, dims=["time", "ch"], axes={"time": AxisArray.TimeAxis(fs=fs)})
+    out = RefractoryTransformer(RefractorySettings(dur=width / fs))(msg)
+    expected = {1: [10, 12, 20, 22, 25], 2: [10, 20, 25]}[width]
+    np.testing.assert_array_equal(out.data.coords[0], expected)
+
+
+def test_refractory_unit_wraps_the_transformer():
+    """#12: refractory enforcement is available as a Unit."""
+    from ezmsg.baseproc import BaseTransformerUnit
+
+    from ezmsg.event.refractory import RefractoryUnit
+
+    assert issubclass(RefractoryUnit, BaseTransformerUnit)
+    assert RefractoryUnit.SETTINGS is RefractorySettings
