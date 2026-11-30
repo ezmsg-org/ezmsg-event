@@ -75,17 +75,23 @@ class BinnedEventAggregator(BaseTransformer[BinnedEventAggregatorSettings, AxisA
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._binner = BinnedAggregateTransformer(self._binner_settings())
+
+    def _binner_settings(self) -> BinnedAggregateSettings:
         # Forwarding this stage's own already-warned setting; warning again would
         # name a sigproc class for something the user set on ours.
         with suppress_axis_deprecation():
-            self._binner = BinnedAggregateTransformer(
-                BinnedAggregateSettings(
-                    axis=self.settings.axis,
-                    bin_duration=self.settings.bin_duration,
-                    operation=AggregationFunction.SUM,
-                    fractional=self.settings.fractional,
-                )
+            return BinnedAggregateSettings(
+                axis=self.settings.axis,
+                bin_duration=self.settings.bin_duration,
+                operation=AggregationFunction.SUM,
+                fractional=self.settings.fractional,
             )
+
+    def update_settings(self, new_settings: BinnedEventAggregatorSettings) -> None:
+        super().update_settings(new_settings)
+        # The binner owns the bin grid; it resets itself only if a bin setting changed.
+        self._binner.update_settings(self._binner_settings())
 
     def _process(self, message: AxisArray) -> AxisArray:
         data = message.data
