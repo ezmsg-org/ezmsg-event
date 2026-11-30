@@ -306,3 +306,19 @@ def test_rate_divides_each_bin_by_its_actual_width(fractional: bool, chunk: int)
     assert out.shape[0] > 20
     np.testing.assert_allclose(out[:, 0], 1000.0)
     np.testing.assert_array_equal(out[:, 1], 0.0)
+
+
+def test_update_settings_reaches_the_binner():
+    """#43: a live update_settings changes the bin width, not just the stored settings."""
+    proc = BinnedEventAggregator(BinnedEventAggregatorSettings(bin_duration=0.01))
+    msg = make_sparse_event_msg(3000)
+    assert proc(msg).axes["time"].gain == pytest.approx(0.01)
+
+    proc.update_settings(BinnedEventAggregatorSettings(bin_duration=0.02))
+    out = proc(make_sparse_event_msg(3150, offset=0.1))
+    assert out.axes["time"].gain == pytest.approx(0.02)
+    assert out.data.shape[0] == 5  # 0.105 s of input: five 20 ms bins and an open one
+
+    # A change to a setting the binner does not use keeps its open bin.
+    proc.update_settings(BinnedEventAggregatorSettings(bin_duration=0.02, scale_output=False))
+    assert proc._binner.state.carry is not None
