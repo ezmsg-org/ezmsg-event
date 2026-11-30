@@ -392,3 +392,26 @@ def test_empty_output_has_the_configured_layout(layout, array_type):
     assert type(full.data) is array_type
     assert type(empty.data) is array_type
     assert empty.data.shape == (0, N_CH)
+
+
+def test_fractional_rate_ratio_raises():
+    """#44: 30 Hz input to 1 kHz output is 33.3 samples per bin; events piled onto each chunk's last sample."""
+    proc = PoissonEventTransformer(PoissonEventSettings(output_fs=1000.0))
+    with pytest.raises(ValueError, match="whole multiple"):
+        proc(make_rate_msg(10, bin_fs=30.0))
+
+
+# 1000 / 21 Hz: its period times 1000 is 20.999999999999996, which int() truncated to 20.
+@pytest.mark.parametrize("bin_fs, output_fs", [(50.0, 1000.0), (100.0, 30_000.0), (1000.0 / 21, 1000.0)])
+def test_output_spans_the_input_without_pile_up(bin_fs, output_fs):
+    """Each chunk covers exactly its input's duration, and its last sample collects no excess of events."""
+    proc = PoissonEventTransformer(PoissonEventSettings(output_fs=output_fs))
+    n_bins, rate = 10, 200.0
+    last, total = 0, 0
+    for i in range(200):
+        out = proc(make_rate_msg(n_bins, rate_hz=rate, bin_fs=bin_fs, offset=i * n_bins / bin_fs))
+        assert out.data.shape[0] == round(n_bins * output_fs / bin_fs)
+        last += int((out.data.coords[0] == out.data.shape[0] - 1).sum())
+        total += out.data.nnz
+    # Expect about total / samples-per-chunk on the last sample; pile-up gave ~1% of all events.
+    assert last < 5 * total / out.data.shape[0] + 5

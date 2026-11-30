@@ -136,7 +136,11 @@ def _flatten_events_unsorted(
 
 class PoissonEventSettings(ez.Settings):
     output_fs: float = 30_000
-    """Output sampling rate."""
+    """Output sampling rate. Must be a whole multiple of the input's rate, so each input bin spans a
+    whole number of output samples.
+
+    Output values are event counts per output sample: usually 1, but at high rates two events of a
+    Poisson process can fall in one sample (about ``rate / output_fs`` of them)."""
 
     layout: str = "coo"
     """Layout of the output event train sparse array. Options are 'coo' or 'gcxs'"""
@@ -168,6 +172,9 @@ class PoissonEventState:
     dims: list[str] | None = None
     """Output dims: the resolved stream dimension, then the channel dimension (input must be 2-D)."""
 
+    samples_per_bin: int = 0
+    """Output samples per input bin: ``output_fs`` times the input's sample period, a whole number."""
+
 
 class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, AxisArray, AxisArray, PoissonEventState]):
     def _reset_state(self, message: AxisArray) -> None:
@@ -178,6 +185,16 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         self.state.threshold = np.random.exponential(1.0, size=n_channels)
         compress = None if self.settings.layout == "coo" else self.settings.compress_dims
         self.state.configs = ConfigChain(self.settings.output_fs, self.settings.layout, compress)
+        samples_per_bin = message.axes[axis].gain * self.settings.output_fs
+        if round(samples_per_bin) < 1 or abs(samples_per_bin - round(samples_per_bin)) > 1e-6:
+            # A fractional ratio truncated the output short of the input's duration: events past the end
+            # piled onto each chunk's last sample, and the output timeline drifted from the input's.
+            raise ValueError(
+                f"PoissonEvent output_fs ({self.settings.output_fs:g} Hz) must be a whole multiple of the "
+                f"input rate ({1 / message.axes[axis].gain:g} Hz); it gives {samples_per_bin:g} output "
+                "samples per input sample."
+            )
+        self.state.samples_per_bin = round(samples_per_bin)
 
     def _as_layout(self, event_array: sparse.COO) -> sparse.SparseArray:
         """Convert to the configured layout, so empty and non-empty outputs share one array type."""
@@ -190,7 +207,7 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         time_ax = message.get_axis_idx(axis)
         n_bins = message.data.shape[time_ax]
         bin_duration = message.axes[axis].gain
-        total_samples = n_bins * int(bin_duration * self.settings.output_fs)
+        total_samples = n_bins * self.state.samples_per_bin
 
         if n_bins == 0:
             ch_ax = message.get_axis_idx(ch_dim)
@@ -244,6 +261,7 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
 
         # Build sparse array (COO handles sorting internally)
         if len(event_samples) > 0:
+            # Only float rounding at the last bin's end can reach total_samples.
             event_samples = np.clip(event_samples, 0, total_samples - 1)
             event_coords = np.vstack([event_samples, event_channels])
             event_data = np.ones(len(event_samples), dtype=np.int8)
