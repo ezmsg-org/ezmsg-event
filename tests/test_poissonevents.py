@@ -381,3 +381,14 @@ class TestPoissonEventTransformer:
         out_normal = proc(msg_normal)
         assert isinstance(out_normal.data, sparse.SparseArray)
         assert out_normal.data.shape[1] == N_CH
+
+
+@pytest.mark.parametrize("layout, array_type", [("coo", sparse.COO), ("gcxs", sparse.GCXS)])
+def test_empty_output_has_the_configured_layout(layout, array_type):
+    """#47: an empty message came out as COO even with layout="gcxs"."""
+    proc = PoissonEventTransformer(PoissonEventSettings(output_fs=1000.0, layout=layout))
+    full = proc(make_rate_msg(5))
+    empty = proc(make_rate_msg(0, offset=0.1))
+    assert type(full.data) is array_type
+    assert type(empty.data) is array_type
+    assert empty.data.shape == (0, N_CH)

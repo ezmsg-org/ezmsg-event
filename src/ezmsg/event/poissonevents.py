@@ -179,6 +179,12 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         compress = None if self.settings.layout == "coo" else self.settings.compress_dims
         self.state.configs = ConfigChain(self.settings.output_fs, self.settings.layout, compress)
 
+    def _as_layout(self, event_array: sparse.COO) -> sparse.SparseArray:
+        """Convert to the configured layout, so empty and non-empty outputs share one array type."""
+        if self.settings.layout == "gcxs":
+            return sparse.GCXS.from_coo(event_array, compressed_axes=self.settings.compress_dims)
+        return event_array
+
     def _process(self, message: AxisArray) -> AxisArray:
         axis, ch_dim = self.state.dims
         time_ax = message.get_axis_idx(axis)
@@ -189,10 +195,12 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         if n_bins == 0:
             ch_ax = message.get_axis_idx(ch_dim)
             n_channels = message.data.shape[ch_ax]
-            event_array = sparse.COO(
-                coords=np.zeros((2, 0), dtype=np.int64),
-                data=np.zeros(0, dtype=np.int8),
-                shape=(0, n_channels),
+            event_array = self._as_layout(
+                sparse.COO(
+                    coords=np.zeros((2, 0), dtype=np.int64),
+                    data=np.zeros(0, dtype=np.int8),
+                    shape=(0, n_channels),
+                )
             )
             return replace(
                 message,
@@ -243,14 +251,13 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
             event_coords = np.zeros((2, 0), dtype=np.int64)
             event_data = np.zeros(0, dtype=np.int8)
 
-        event_array = sparse.COO(
-            coords=event_coords,
-            data=event_data,
-            shape=(total_samples, n_channels),
+        event_array = self._as_layout(
+            sparse.COO(
+                coords=event_coords,
+                data=event_data,
+                shape=(total_samples, n_channels),
+            )
         )
-
-        if self.settings.layout == "gcxs":
-            event_array = sparse.GCXS.from_coo(event_array, compressed_axes=self.settings.compress_dims)
 
         return replace(
             message,
