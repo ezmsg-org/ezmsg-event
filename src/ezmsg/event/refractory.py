@@ -2,13 +2,14 @@ import ezmsg.core as ez
 import numpy as np
 import numpy.typing as npt
 import sparse
-from ezmsg.baseproc import BaseStatefulTransformer, processor_state, resolve_stream_dim
+from ezmsg.baseproc import BaseStatefulTransformer, BaseTransformerUnit, processor_state, resolve_stream_dim
 from ezmsg.util.messages.axisarray import AxisArray, replace
 
 
 class RefractorySettings(ez.Settings):
     dur: float = 0.001
-    """The minimum duration between events in seconds. If 0 (default), no refractory period is enforced."""
+    """The minimum duration between events in seconds. Within it after an event, later events on the same
+    channel are dropped. A duration under one sample enforces no refractory period."""
 
 
 @processor_state
@@ -34,7 +35,7 @@ class RefractoryTransformer(BaseStatefulTransformer[RefractorySettings, AxisArra
         self._state.elapsed = np.zeros((n_feats,), dtype=int) + (self._state.width + 1)
 
     def _process(self, message: AxisArray) -> AxisArray:
-        if self._state.width <= 2:
+        if self._state.width < 1:
             return message
 
         ax_idx = message.get_axis_idx(self._state.axis)
@@ -122,3 +123,9 @@ class RefractoryTransformer(BaseStatefulTransformer[RefractorySettings, AxisArra
         )
 
         return replace(message, data=result)
+
+
+class RefractoryUnit(BaseTransformerUnit[RefractorySettings, AxisArray, AxisArray, RefractoryTransformer]):
+    """Drop events that follow an earlier event on the same channel within ``dur`` seconds."""
+
+    SETTINGS = RefractorySettings
