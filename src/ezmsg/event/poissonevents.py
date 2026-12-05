@@ -13,16 +13,43 @@ from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray
 from ezmsg.util.messages.util import replace
 
+_WEYL = np.uint64(0x9E3779B97F4A7C15)
+_MIX1 = np.uint64(0xBF58476D1CE4E5B9)
+_MIX2 = np.uint64(0x94D049BB133111EB)
+
+
+@numba.jit(nopython=True, cache=True)
+def _exp1(rng: np.uint64) -> tuple[float, np.uint64]:
+    """One Exp(1) draw from a SplitMix64 stream; returns the draw and the advanced stream state.
+
+    Each channel owns its stream, so its draws don't depend on numba's threads or on chunking."""
+    rng = rng + _WEYL
+    z = (rng ^ (rng >> np.uint64(30))) * _MIX1
+    z = (z ^ (z >> np.uint64(27))) * _MIX2
+    z = z ^ (z >> np.uint64(31))
+    return -np.log(1.0 - (z >> np.uint64(11)) * (1.0 / 9007199254740992.0)), rng
+
+
+@numba.jit(nopython=True, cache=True)
+def _exp1_all(rng: np.ndarray) -> np.ndarray:
+    """One Exp(1) draw per channel; advances ``rng`` in place."""
+    out = np.empty(len(rng))
+    for ch in range(len(rng)):
+        out[ch], rng[ch] = _exp1(rng[ch])
+    return out
+
 
 @numba.jit(nopython=True, cache=True)
 def _inhomogeneous_poisson_generator(
     rates: np.ndarray,  # (n_bins,) rates for this channel
     accumulated: float,  # initial accumulated value
     threshold: float,  # initial threshold
+    rng: np.uint64,  # this channel's random stream state
     bin_duration: float,
     output_fs: float,
+    samples_per_bin: int,
     max_events: int,
-) -> tuple[np.ndarray, int, float, float]:
+) -> tuple[np.ndarray, int, float, float, np.uint64]:
     """
     Inhomogeneous Poisson process event generator using the integration method.
 
@@ -31,13 +58,13 @@ def _inhomogeneous_poisson_generator(
         n_events: actual number of events generated
         accumulated: updated accumulated value for next chunk
         threshold: updated threshold for next chunk
+        rng: updated random stream state for next chunk
     """
     event_samples = np.empty(max_events, dtype=np.int64)
     n_events = 0
     n_bins = len(rates)
 
     for t in range(n_bins):
-        bin_start = t * bin_duration
         rate = rates[t]
         time_in_bin = 0.0
 
@@ -52,16 +79,17 @@ def _inhomogeneous_poisson_generator(
 
             # Record event
             if n_events < max_events:
-                event_sample = int((event_time + bin_start) * output_fs)
+                # Offset by whole bins after flooring, so the sample doesn't depend on where chunks split.
+                event_sample = int(event_time * output_fs) + t * samples_per_bin
                 event_samples[n_events] = event_sample
                 n_events += 1
 
             # Update state for next event
             time_in_bin = event_time
             accumulated = 0.0
-            threshold = np.random.exponential(1.0)
+            threshold, rng = _exp1(rng)
 
-    return event_samples, n_events, accumulated, threshold
+    return event_samples, n_events, accumulated, threshold, rng
 
 
 @numba.jit(nopython=True, parallel=True, cache=True)
@@ -69,10 +97,12 @@ def _generate_events_all_channels(
     rates_array: np.ndarray,  # (n_bins, n_channels)
     accumulated: np.ndarray,  # (n_channels,)
     threshold: np.ndarray,  # (n_channels,)
+    rng: np.ndarray,  # (n_channels,) uint64 random stream states
     bin_duration: float,
     output_fs: float,
+    samples_per_bin: int,
     max_events_per_channel: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """Generate events for all channels in parallel.
 
     Returns:
@@ -80,6 +110,7 @@ def _generate_events_all_channels(
         event_counts: (n_channels,) number of events per channel
         accumulated_out: (n_channels,) updated accumulated values
         threshold_out: (n_channels,) updated thresholds
+        rng_out: (n_channels,) updated random stream states
     """
     n_bins, n_channels = rates_array.shape
 
@@ -88,16 +119,19 @@ def _generate_events_all_channels(
     event_counts = np.empty(n_channels, dtype=np.int64)
     accumulated_out = np.empty(n_channels, dtype=np.float64)
     threshold_out = np.empty(n_channels, dtype=np.float64)
+    rng_out = np.empty(n_channels, dtype=np.uint64)
 
     # Process each channel in parallel
     for ch in numba.prange(n_channels):
         rates = rates_array[:, ch]
-        samples, count, acc, thresh = _inhomogeneous_poisson_generator(
+        samples, count, acc, thresh, rng_out[ch] = _inhomogeneous_poisson_generator(
             rates,
             accumulated[ch],
             threshold[ch],
+            rng[ch],
             bin_duration,
             output_fs,
+            samples_per_bin,
             max_events_per_channel,
         )
         all_event_samples[ch, :] = samples
@@ -105,7 +139,7 @@ def _generate_events_all_channels(
         accumulated_out[ch] = acc
         threshold_out[ch] = thresh
 
-    return all_event_samples, event_counts, accumulated_out, threshold_out
+    return all_event_samples, event_counts, accumulated_out, threshold_out, rng_out
 
 
 @numba.jit(nopython=True, cache=True)
@@ -157,6 +191,10 @@ class PoissonEventSettings(ez.Settings):
     max_rate: float = 500.0
     """Maximum expected firing rate (Hz). Used to pre-allocate event arrays."""
 
+    seed: int | None = None
+    """Seed for the spike times. The same seed and input rates give the same events, however the input
+    is chunked and however many threads numba uses. None draws a fresh seed from the OS on each reset."""
+
 
 @processor_state
 class PoissonEventState:
@@ -165,6 +203,9 @@ class PoissonEventState:
 
     threshold: npt.NDArray | None = None
     """Exp(1) threshold for next event for each channel."""
+
+    rng: npt.NDArray | None = None
+    """Random stream state (uint64) for each channel, seeded from ``settings.seed``."""
 
     configs: ConfigChain | None = None
     """Derives the output's config_id (sparse int8 events at ``output_fs``) from the input's."""
@@ -184,7 +225,8 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         self.state.dims = [axis] + [d for d in message.dims if d != axis]
         n_channels = message.data.shape[message.get_axis_idx(self.state.dims[1])]
         self.state.accumulated = np.zeros(n_channels)
-        self.state.threshold = np.random.exponential(1.0, size=n_channels)
+        self.state.rng = np.random.SeedSequence(self.settings.seed).generate_state(n_channels, np.uint64)
+        self.state.threshold = _exp1_all(self.state.rng)
         compress = None if self.settings.layout == "coo" else self.settings.compress_dims
         self.state.configs = ConfigChain(self.settings.output_fs, self.settings.layout, compress)
         samples_per_bin = message.axes[axis].gain * self.settings.output_fs
@@ -245,18 +287,21 @@ class PoissonEventTransformer(BaseStatefulTransformer[PoissonEventSettings, Axis
         max_events_per_channel = max(int(max_input_rate * total_time * 3) + 10, 20)
 
         # Generate events using numba (parallel across channels)
-        all_event_samples, event_counts, accumulated_out, threshold_out = _generate_events_all_channels(
+        all_event_samples, event_counts, accumulated_out, threshold_out, rng_out = _generate_events_all_channels(
             rates_array,
             self.state.accumulated,
             self.state.threshold,
+            self.state.rng,
             bin_duration,
             self.settings.output_fs,
+            self.state.samples_per_bin,
             max_events_per_channel,
         )
 
         # Update state for next chunk
         self.state.accumulated = accumulated_out
         self.state.threshold = threshold_out
+        self.state.rng = rng_out
 
         # Flatten per-channel arrays into coordinate arrays
         event_samples, event_channels = _flatten_events_unsorted(all_event_samples, event_counts)
