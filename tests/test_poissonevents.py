@@ -415,3 +415,40 @@ def test_output_spans_the_input_without_pile_up(bin_fs, output_fs):
         total += out.data.nnz
     # Expect about total / samples-per-chunk on the last sample; pile-up gave ~1% of all events.
     assert last < 5 * total / out.data.shape[0] + 5
+
+
+def _seeded_events(seed, rates, chunk_bins):
+    proc = PoissonEventTransformer(PoissonEventSettings(output_fs=30_000, seed=seed))
+    outs = [proc(make_rate_message(rates[i : i + chunk_bins])).data for i in range(0, len(rates), chunk_bins)]
+    return sparse.concatenate(outs, axis=0).todense()
+
+
+def test_seed_is_reproducible_across_chunking_and_threads():
+    import numba
+
+    rates = np.random.default_rng(0).uniform(0, 300, size=(200, 16))
+    ref = _seeded_events(7, rates, 200)
+    assert ref.sum() > 0
+    np.testing.assert_array_equal(_seeded_events(7, rates, 200), ref)
+    np.testing.assert_array_equal(_seeded_events(7, rates, 13), ref)
+    n_threads = numba.get_num_threads()
+    numba.set_num_threads(1)
+    try:
+        np.testing.assert_array_equal(_seeded_events(7, rates, 50), ref)
+    finally:
+        numba.set_num_threads(n_threads)
+    assert not np.array_equal(_seeded_events(8, rates, 200), ref)
+
+
+def test_unseeded_runs_differ():
+    rates = np.full((50, 8), 100.0)
+    assert not np.array_equal(_seeded_events(None, rates, 50), _seeded_events(None, rates, 50))
+
+
+def test_seeded_draws_are_exp1():
+    from ezmsg.event.poissonevents import _exp1_all
+
+    rng = np.random.SeedSequence(1).generate_state(1, np.uint64)
+    draws = np.concatenate([_exp1_all(rng) for _ in range(20_000)])
+    assert draws.min() >= 0
+    assert abs(draws.mean() - 1) < 0.03 and abs(draws.var() - 1) < 0.06
