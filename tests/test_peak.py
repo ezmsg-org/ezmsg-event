@@ -349,3 +349,49 @@ def test_threshold_crossing_empty_time_first_mlx_metal():
     mx.eval(out_normal.data)
     assert not isinstance(out_normal.data, sparse.SparseArray)
     assert out_normal.data.shape == (64, N_CH)
+
+
+def _require_cupy():
+    cp = pytest.importorskip("cupy")
+    try:
+        if cp.cuda.runtime.getDeviceCount() < 1:
+            pytest.skip("no CUDA device")
+    except Exception:  # noqa: BLE001 - no driver
+        pytest.skip("no CUDA device")
+    return cp
+
+
+@pytest.mark.parametrize("output_format", [OutputFormat.DENSE, OutputFormat.SPARSE])
+@pytest.mark.parametrize("threshold, refrac_dur", [(-3.0, 0.0), (-3.0, 0.001), (2.5, 0.001)])
+@pytest.mark.parametrize("extra", [{}, {"return_peak_val": True}, {"align_on_peak": True}])
+def test_threshold_crossing_cupy_matches_numpy(output_format, threshold, refrac_dur, extra):
+    """On CuPy the crossings are found on the device and only their indices come to the host; the
+    events (and, dense, the output on the device) match the numpy path exactly."""
+    cp = _require_cupy()
+    fs = 30_000.0
+    rng = np.random.default_rng(5)
+    x = rng.standard_normal((30_000 + 17, 24)) * 1.3
+
+    def run(wrap):
+        proc = ThresholdCrossingTransformer(
+            ThresholdSettings(threshold=threshold, refrac_dur=refrac_dur, output_format=output_format, **extra)
+        )
+        outs, start = [], 0
+        for n in (10_000, 1, 9_999, 5_000, 5_017):
+            msg = AxisArray(
+                wrap(x[start : start + n]),
+                dims=["time", "ch"],
+                axes={"time": AxisArray.TimeAxis(fs=fs, offset=start / fs)},
+            )
+            outs.append(proc(msg))
+            start += n
+        return outs
+
+    a, b = run(lambda d: d), run(cp.asarray)
+    for oa, ob in zip(a, b, strict=True):
+        assert oa.axes["time"].offset == ob.axes["time"].offset
+        if output_format == OutputFormat.DENSE:
+            assert isinstance(ob.data, cp.ndarray)
+            np.testing.assert_array_equal(cp.asnumpy(ob.data), np.asarray(oa.data))
+        else:
+            np.testing.assert_array_equal(ob.data.todense(), oa.data.todense())
