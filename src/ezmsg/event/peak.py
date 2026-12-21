@@ -18,7 +18,7 @@ import ezmsg.core as ez
 import numpy as np
 import numpy.typing as npt
 import sparse
-from array_api_compat import get_namespace, is_numpy_array
+from array_api_compat import get_namespace, is_cupy_array, is_numpy_array
 from ezmsg.baseproc import (
     BaseStatefulTransformer,
     BaseTransformerUnit,
@@ -29,6 +29,16 @@ from ezmsg.baseproc import (
 from ezmsg.sigproc.scaler import AdaptiveStandardScalerTransformer
 from ezmsg.sigproc.util.segment import ConfigChain
 from ezmsg.util.messages.axisarray import AxisArray, replace  # slice_along_axis,
+
+
+def _to_host(x):
+    """``x`` as a numpy array. CuPy refuses implicit conversion (``np.asarray``), so its
+    arrays are copied off the device explicitly; anything else converts as before."""
+    if is_numpy_array(x):
+        return x
+    if is_cupy_array(x):
+        return x.get()
+    return np.asarray(x)
 
 
 class OutputFormat(str, Enum):
@@ -330,10 +340,14 @@ class ThresholdCrossingTransformer(
         # Find threshold _crossing_: where sample k is over and sample k-1 is not over.
         b_cross_over = overs[1:] & ~overs[:-1]
 
-        # Convert boolean arrays to numpy for event detection (np.where, lexsort, etc.)
-        overs_np = np.asarray(overs) if not is_numpy_array(overs) else overs
-        b_cross_over_np = np.asarray(b_cross_over) if not is_numpy_array(b_cross_over) else b_cross_over
-        cross_idx = list(np.where(b_cross_over_np))  # List of indices into each dim
+        # Event detection (np.where, lexsort, etc.) runs on the host. On CuPy only the crossings'
+        # indices leave the device; `overs` is copied over only if postprocessing needs it.
+        if is_cupy_array(b_cross_over):
+            overs_np = None
+            cross_idx = [_.get() for _ in xp.nonzero(b_cross_over)]
+        else:
+            overs_np = _to_host(overs)
+            cross_idx = list(np.where(_to_host(b_cross_over)))  # List of indices into each dim
         # We ignored the first sample when looking for crosses so we increment the sample index by 1.
         cross_idx[0] += 1
         # Sort events by feature first, then by time within each feature.
@@ -353,7 +367,7 @@ class ThresholdCrossingTransformer(
         if self._state.refrac_width > 2 and len(cross_idx[0]) > 0:
             # Find the unique set of features that have at least one cross-over,
             # and the indices of the first crossover for each.
-            ravel_feat_inds = np.ravel_multi_index(cross_idx[1:], overs_np.shape[1:])
+            ravel_feat_inds = np.ravel_multi_index(cross_idx[1:], overs.shape[1:])
             uq_feats, feat_splits = np.unique(ravel_feat_inds, return_index=True)
             # Calculate the inter-event intervals (IEIs) for each feature. First get all the IEIs.
             ieis = np.diff(np.hstack(([cross_idx[0][0] + 1], cross_idx[0])))
@@ -379,7 +393,7 @@ class ThresholdCrossingTransformer(
             cross_idx = [np.delete(_, final_drop) for _ in cross_idx]
 
         # Calculate the 'value' at each event.
-        hold_idx = overs_np.shape[0] - 1
+        hold_idx = overs.shape[0] - 1
         if len(cross_idx[0]) == 0:
             # No events; no values to calculate.
             result_val = np.ones(
@@ -390,7 +404,9 @@ class ThresholdCrossingTransformer(
             # No postprocessing required. TODO: Why is min_width <= 1 a requirement here?
             result_val = np.ones(cross_idx[0].shape, dtype=bool)
         else:
-            cross_idx, result_val, hold_idx = self._postprocess_peaks(cross_idx, hold_idx, overs_np, data)
+            cross_idx, result_val, hold_idx = self._postprocess_peaks(
+                cross_idx, hold_idx, overs_np if overs_np is not None else _to_host(overs), data
+            )
 
         # Save data for next iteration
         self._state.data = data[hold_idx:]
@@ -414,10 +430,16 @@ class ThresholdCrossingTransformer(
         else:
             # Dense in the input's namespace so accelerator data stays on device downstream.
             out_dtype = data.dtype if self.settings.return_peak_val else bool
-            dense_np = np.zeros(out_shape, dtype=out_dtype)
-            if cross_idx[0].size > 0:
-                dense_np[tuple(cross_idx)] = result_val
-            result = dense_np if xp is np else xp.asarray(dense_np)
+            if is_cupy_array(data):
+                # Scattered on the device: only the events' indices and values cross the bus.
+                result = xp.zeros(out_shape, dtype=out_dtype)
+                if cross_idx[0].size > 0:
+                    result[tuple(xp.asarray(_) for _ in cross_idx)] = xp.asarray(result_val)
+            else:
+                dense_np = np.zeros(out_shape, dtype=out_dtype)
+                if cross_idx[0].size > 0:
+                    dense_np[tuple(cross_idx)] = result_val
+                result = dense_np if xp is np else xp.asarray(dense_np)
         return self._wrap_output(message, result, t0_offset_samples=-(n_prepended - 1))
 
     def _postprocess_peaks(self, cross_idx, hold_idx, overs_np, data):
@@ -468,14 +490,10 @@ class ThresholdCrossingTransformer(
         result_val = np.ones(cross_idx[0].shape, dtype=bool)
 
         if self.settings.align_on_peak or self.settings.return_peak_val:
-            data_np = np.asarray(data) if not is_numpy_array(data) else data
+            data_np = _to_host(data)
             raw_source_np = data_np
             if self._state.data_raw is not None:
-                raw_source_np = (
-                    np.asarray(self._state.data_raw)
-                    if not is_numpy_array(self._state.data_raw)
-                    else self._state.data_raw
-                )
+                raw_source_np = _to_host(self._state.data_raw)
             # Process peaks in batches by length so short peaks don't give incorrect argmax results.
             # TODO: Check performance of using a masked array instead. Might take longer to create the mask.
             pk_offset = np.zeros_like(ev_len)
